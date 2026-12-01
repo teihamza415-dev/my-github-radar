@@ -1,0 +1,78 @@
+name: Web4 Radar realtime
+
+# Runs the realtime search daemon ONE cycle per run (--once), every 5 minutes.
+# Each cycle re-scans the last SEARCH_WINDOW_MIN minutes with overlap, so even
+# if GitHub delays a scheduled run no project is missed. The database lives on
+# the same "web4-radar-state" branch as the hourly radar, and both workflows
+# share one concurrency group so they never touch the database at the same time.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # every 5 minutes
+  workflow_dispatch:
+
+concurrency:
+  group: web4-radar
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  STATE_BRANCH: web4-radar-state
+
+jobs:
+  realtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Load database from state branch
+        run: |
+          if git fetch --depth=1 origin "$STATE_BRANCH" 2>/dev/null; then
+            git show "FETCH_HEAD:web4_radar.db" > web4_radar.db 2>/dev/null || rm -f web4_radar.db
+            echo "Loaded database from $STATE_BRANCH"
+          else
+            echo "No state branch yet - first run starts from an empty database"
+          fi
+
+      - name: Run one realtime search cycle
+        env:
+          DISCORD_WEBHOOK_HIGH: ${{ secrets.DISCORD_WEBHOOK_HIGH }}
+          DISCORD_WEBHOOK_ALL: ${{ secrets.DISCORD_WEBHOOK_ALL }}
+          GITHUB_TOKEN: ${{ secrets.GH_SEARCH_TOKEN || github.token }}
+          SEND_ALL_TIER: ${{ vars.SEND_ALL_TIER || '1' }}
+          SEARCH_WINDOW_MIN: "30"   # generous overlap: survives Actions scheduling delays
+        run: python web4_radar.py --once --once
+
+      - name: Save database to state branch
+        if: always()
+        run: |
+          [ -f web4_radar.db ] || { echo "No database to save"; exit 0; }
+          git config --global user.name  "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          WORK=$(mktemp -d)
+          for i in 1 2 3 4 5; do
+            rm -rf "$WORK" && mkdir -p "$WORK" && cd "$WORK" && git init -q
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            if git fetch -q --depth=1 origin "$STATE_BRANCH" 2>/dev/null; then
+              git checkout -q -B "$STATE_BRANCH" FETCH_HEAD
+            else
+              git checkout -q --orphan "$STATE_BRANCH"
+            fi
+            cp "$GITHUB_WORKSPACE/web4_radar.db" web4_radar.db
+            git add -f web4_radar.db
+            if git diff --cached --quiet; then echo "No change"; exit 0; fi
+            git commit -q -m "web4 realtime database update [skip ci]"
+            if git push -q origin "HEAD:$STATE_BRANCH"; then echo "Saved"; exit 0; fi
+            echo "Push raced with another run, retrying ($i)"; sleep $((i * 3))
+          done
+          echo "::error::Could not save radar database"; exit 1
